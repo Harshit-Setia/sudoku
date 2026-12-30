@@ -6,6 +6,8 @@ const state = {
   difficulty: 'medium',
   initialPuzzle: null,
   board: null,
+  notes: null,
+  notesMode: false,
   selected: null, // { row, col }
   serverConflicts: new Set(),
   startedAt: null,
@@ -31,6 +33,38 @@ const matchTimerEl = document.getElementById('match-timer');
 const waitingFinishBanner = document.getElementById('waiting-finish-banner');
 const resultsModal = document.getElementById('results-modal');
 const rematchStatus = document.getElementById('rematch-status');
+const themeToggleBtn = document.getElementById('theme-toggle');
+const notesToggleBtn = document.getElementById('notes-toggle-btn');
+
+function applyTheme(theme) {
+  const normalized = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', normalized);
+  localStorage.setItem('sudoku-theme', normalized);
+  themeToggleBtn.textContent = normalized === 'dark' ? '☀️ Light' : '🌙 Dark';
+}
+
+applyTheme(localStorage.getItem('sudoku-theme') || 'light');
+themeToggleBtn.addEventListener('click', () => {
+  const current = document.documentElement.getAttribute('data-theme');
+  applyTheme(current === 'dark' ? 'light' : 'dark');
+});
+
+function createEmptyNotes() {
+  return Array.from({ length: 9 }, () => Array.from({ length: 9 }, () => new Set()));
+}
+
+function setNotesMode(enabled) {
+  state.notesMode = enabled;
+  notesToggleBtn.classList.toggle('active', enabled);
+  notesToggleBtn.setAttribute('aria-pressed', String(enabled));
+  notesToggleBtn.innerHTML = enabled
+    ? '✏️ Notes: ON <span class="shortcut-hint">(N)</span>'
+    : '✏️ Notes: OFF <span class="shortcut-hint">(N)</span>';
+}
+
+notesToggleBtn.addEventListener('click', () => {
+  setNotesMode(!state.notesMode);
+});
 
 function showView(name) {
   Object.entries(views).forEach(([key, el]) => {
@@ -108,6 +142,31 @@ function isPeer(r1, c1, r2, c2) {
   return Math.floor(r1 / 3) === Math.floor(r2 / 3) && Math.floor(c1 / 3) === Math.floor(c2 / 3);
 }
 
+function updateRemainingCounts() {
+  if (!state.board) return;
+  const counts = Array(10).fill(0);
+  for (let r = 0; r < 9; r += 1) {
+    for (let c = 0; c < 9; c += 1) {
+      const val = state.board[r][c];
+      if (val >= 1 && val <= 9) {
+        counts[val] += 1;
+      }
+    }
+  }
+
+  for (let num = 1; num <= 9; num += 1) {
+    const remaining = Math.max(0, 9 - counts[num]);
+    const remEl = document.getElementById(`rem-${num}`);
+    if (remEl) {
+      remEl.textContent = String(remaining);
+    }
+    const btn = document.querySelector(`.num-btn[data-num="${num}"]`);
+    if (btn) {
+      btn.classList.toggle('completed', remaining === 0);
+    }
+  }
+}
+
 function renderBoard(flashWrongCell = null) {
   boardEl.innerHTML = '';
   const sel = state.selected;
@@ -127,7 +186,24 @@ function renderBoard(flashWrongCell = null) {
       const isGiven = state.initialPuzzle[r][c] !== 0;
 
       if (isGiven) btn.classList.add('given');
-      if (val !== 0) btn.textContent = String(val);
+      if (val !== 0) {
+        btn.textContent = String(val);
+      } else if (state.notes && state.notes[r][c].size > 0) {
+        const notesGrid = document.createElement('div');
+        notesGrid.className = 'cell-notes';
+        for (let n = 1; n <= 9; n += 1) {
+          const span = document.createElement('span');
+          span.className = 'note-digit';
+          if (state.notes[r][c].has(n)) {
+            span.textContent = String(n);
+            if (selectedVal !== 0 && n === selectedVal) {
+              span.classList.add('same-note');
+            }
+          }
+          notesGrid.appendChild(span);
+        }
+        btn.appendChild(notesGrid);
+      }
 
       if (sel) {
         if (sel.row === r && sel.col === c) {
@@ -158,6 +234,8 @@ function renderBoard(flashWrongCell = null) {
       boardEl.appendChild(btn);
     }
   }
+
+  updateRemainingCounts();
 }
 
 function updatePlayerCard(prefix, summary) {
@@ -181,18 +259,53 @@ function updatePlayerCard(prefix, summary) {
   }
 }
 
+function clearPeerNotes(row, col, num) {
+  if (!state.notes || num < 1 || num > 9) return;
+  for (let r = 0; r < 9; r += 1) {
+    for (let c = 0; c < 9; c += 1) {
+      if (isPeer(row, col, r, c)) {
+        state.notes[r][c].delete(num);
+      }
+    }
+  }
+}
+
 function submitDigit(num) {
   if (state.finished || !state.selected) return;
   const { row, col } = state.selected;
   if (state.initialPuzzle[row][col] !== 0) return;
 
+  if (state.notesMode && num !== 0) {
+    if (state.board[row][col] !== 0) return;
+    if (state.notes[row][col].has(num)) {
+      state.notes[row][col].delete(num);
+    } else {
+      state.notes[row][col].add(num);
+    }
+    renderBoard();
+    return;
+  }
+
+  if (num === 0 && state.board[row][col] === 0 && state.notes[row][col].size > 0) {
+    state.notes[row][col].clear();
+    renderBoard();
+    return;
+  }
+
   state.board[row][col] = num;
+  if (num !== 0) {
+    state.notes[row][col].clear();
+  }
   renderBoard();
 
   socket.emit('game:move', { row, col, value: num }, (res) => {
     if (!res || res.error) return;
     state.serverConflicts = new Set(res.conflicts || []);
     updatePlayerCard('me', res.playerSummary);
+
+    if (res.valid && num !== 0) {
+      clearPeerNotes(row, col, num);
+    }
 
     if (res.playerSummary.finished) {
       state.finished = true;
@@ -289,6 +402,11 @@ document.addEventListener('keydown', (e) => {
   if (!views.game.classList.contains('active') || state.finished) return;
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
 
+  if (e.key === 'n' || e.key === 'N') {
+    e.preventDefault();
+    setNotesMode(!state.notesMode);
+    return;
+  }
   if (e.key >= '1' && e.key <= '9') {
     e.preventDefault();
     submitDigit(Number(e.key));
@@ -343,6 +461,8 @@ socket.on('game:start', (data) => {
   state.difficulty = data.difficulty;
   state.initialPuzzle = data.puzzle.map((r) => [...r]);
   state.board = data.puzzle.map((r) => [...r]);
+  state.notes = createEmptyNotes();
+  setNotesMode(false);
   state.selected = { row: 0, col: 0 };
   state.serverConflicts = new Set();
   state.startedAt = Date.now();
@@ -369,6 +489,13 @@ socket.on('game:start', (data) => {
 
 socket.on('game:opponentUpdate', (oppSummary) => {
   updatePlayerCard('opp', oppSummary);
+});
+
+socket.on('game:opponentDisconnected', () => {
+  const statusEl = document.getElementById('opp-status');
+  statusEl.textContent = 'Disconnected';
+  statusEl.classList.remove('done');
+  statusEl.classList.add('forfeit');
 });
 
 socket.on('game:rematchRequested', () => {

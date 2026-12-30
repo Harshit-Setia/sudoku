@@ -16,10 +16,15 @@
             <p class="subtitle">Live Two-Player Challenge</p>
           </div>
         </div>
-        <div id="room-pill" class="room-pill hidden">
-          <span>Room:</span>
-          <strong id="topbar-room-code">------</strong>
-          <span id="topbar-difficulty" class="diff-badge">Medium</span>
+        <div class="topbar-actions">
+          <div id="room-pill" class="room-pill hidden">
+            <span>Room:</span>
+            <strong id="topbar-room-code">------</strong>
+            <span id="topbar-difficulty" class="diff-badge">Medium</span>
+          </div>
+          <button id="theme-toggle" type="button" class="btn btn-secondary btn-small" aria-label="Toggle theme">
+            🌙 Dark
+          </button>
         </div>
       </header>
 
@@ -155,16 +160,53 @@
           ></div>
 
           <aside class="controls-panel">
+            <div class="mode-row">
+              <button
+                type="button"
+                id="notes-toggle-btn"
+                class="btn btn-secondary notes-toggle full-width"
+                aria-pressed="false"
+              >
+                ✏️ Notes: OFF <span class="shortcut-hint">(N)</span>
+              </button>
+            </div>
             <div class="numpad" aria-label="Number pad">
-              <button type="button" class="num-btn" data-num="1">1</button>
-              <button type="button" class="num-btn" data-num="2">2</button>
-              <button type="button" class="num-btn" data-num="3">3</button>
-              <button type="button" class="num-btn" data-num="4">4</button>
-              <button type="button" class="num-btn" data-num="5">5</button>
-              <button type="button" class="num-btn" data-num="6">6</button>
-              <button type="button" class="num-btn" data-num="7">7</button>
-              <button type="button" class="num-btn" data-num="8">8</button>
-              <button type="button" class="num-btn" data-num="9">9</button>
+              <button type="button" class="num-btn" data-num="1">
+                <span class="num-digit">1</span>
+                <span class="num-rem" id="rem-1">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="2">
+                <span class="num-digit">2</span>
+                <span class="num-rem" id="rem-2">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="3">
+                <span class="num-digit">3</span>
+                <span class="num-rem" id="rem-3">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="4">
+                <span class="num-digit">4</span>
+                <span class="num-rem" id="rem-4">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="5">
+                <span class="num-digit">5</span>
+                <span class="num-rem" id="rem-5">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="6">
+                <span class="num-digit">6</span>
+                <span class="num-rem" id="rem-6">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="7">
+                <span class="num-digit">7</span>
+                <span class="num-rem" id="rem-7">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="8">
+                <span class="num-digit">8</span>
+                <span class="num-rem" id="rem-8">9</span>
+              </button>
+              <button type="button" class="num-btn" data-num="9">
+                <span class="num-digit">9</span>
+                <span class="num-rem" id="rem-9">9</span>
+              </button>
             </div>
             <button type="button" id="erase-btn" class="btn btn-secondary full-width">
               Erase Cell (Backspace)
