@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   DIFFICULTIES,
   calculateScore,
@@ -24,9 +25,10 @@ function sanitizeName(name, fallback) {
   return trimmed || fallback;
 }
 
-function createPlayerState(id, name, puzzle) {
+function createPlayerState(id, name, puzzle, token = crypto.randomUUID()) {
   return {
     id,
+    token,
     name,
     board: cloneBoard(puzzle),
     mistakes: 0,
@@ -35,6 +37,8 @@ function createPlayerState(id, name, puzzle) {
     forfeited: false,
     finishTimeMs: null,
     score: 0,
+    connected: true,
+    disconnectedAt: null,
   };
 }
 
@@ -66,6 +70,7 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
       forfeited: player.forfeited,
       finishTimeMs: player.finishTimeMs,
       score: player.score,
+      connected: player.connected,
     };
   }
 
@@ -146,17 +151,73 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
       roomCode,
       difficulty: validDiff,
       playerId: socketId,
+      playerToken: host.token,
       players: [getPlayerSummary(host, puzzleData.totalToFill)],
     };
   }
 
-  function joinRoom(socketId, rawCode, playerName) {
+  function rejoinRoom(socketId, rawCode, playerToken, playerName) {
+    const roomCode = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
+    const room = rooms.get(roomCode);
+    if (!room) {
+      return { error: 'Room not found or expired.' };
+    }
+
+    let player = null;
+    if (typeof playerToken === 'string' && playerToken.trim()) {
+      player = room.players.find((p) => p.token === playerToken.trim());
+    }
+
+    if (!player && typeof playerName === 'string' && playerName.trim()) {
+      const targetName = playerName.trim().toLowerCase();
+      player = room.players.find(
+        (p) => !p.connected && p.name.toLowerCase() === targetName
+      );
+    }
+
+    if (!player) {
+      return { error: 'Could not find an active session for you in this room.' };
+    }
+
+    if (player.id && player.id !== socketId) {
+      socketToRoom.delete(player.id);
+    }
+
+    player.id = socketId;
+    player.connected = true;
+    player.disconnectedAt = null;
+    socketToRoom.set(socketId, roomCode);
+
+    return {
+      rejoined: true,
+      roomCode,
+      difficulty: room.difficulty,
+      status: room.status,
+      playerId: player.id,
+      playerToken: player.token,
+      puzzle: cloneBoard(room.puzzleData.puzzle),
+      board: cloneBoard(player.board),
+      totalToFill: room.puzzleData.totalToFill,
+      startedAt: room.startedAt,
+      serverConflicts: getAllConflicts(player.board),
+      players: room.players.map((p) => getPlayerSummary(p, room.puzzleData.totalToFill)),
+      results: room.status === 'finished' ? computeResults(room) : null,
+      rematchRequestedByOpponent:
+        room.rematchVotes.size > 0 && !room.rematchVotes.has(player.token),
+    };
+  }
+
+  function joinRoom(socketId, rawCode, playerName, playerToken) {
     const roomCode = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
     const room = rooms.get(roomCode);
     if (!room) {
       return { error: 'Room not found. Check the room code and try again.' };
     }
     if (room.status !== 'waiting' || room.players.length >= 2) {
+      const rejoinResult = rejoinRoom(socketId, roomCode, playerToken, playerName);
+      if (!rejoinResult.error) {
+        return rejoinResult;
+      }
       return { error: 'This room is already full or in progress.' };
     }
 
@@ -173,6 +234,8 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
     return {
       roomCode,
       difficulty: room.difficulty,
+      playerId: socketId,
+      playerToken: guest.token,
       puzzle: cloneBoard(room.puzzleData.puzzle),
       totalToFill: room.puzzleData.totalToFill,
       startedAt: room.startedAt,
@@ -270,15 +333,8 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
     };
   }
 
-  function forfeitPlayer(socketId) {
-    const roomCode = socketToRoom.get(socketId);
-    const room = rooms.get(roomCode);
-    if (!room || room.status !== 'playing') {
-      return null;
-    }
-
-    const player = room.players.find((p) => p.id === socketId);
-    if (!player || player.finished) {
+  function forfeitRoomPlayer(room, player) {
+    if (!room || room.status !== 'playing' || !player || player.finished) {
       return null;
     }
 
@@ -302,11 +358,22 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
     }
 
     return {
-      roomCode,
+      roomCode: room.code,
       playerSummary: getPlayerSummary(player, room.puzzleData.totalToFill),
       matchFinished,
       results,
     };
+  }
+
+  function forfeitPlayer(socketId) {
+    const roomCode = socketToRoom.get(socketId);
+    const room = rooms.get(roomCode);
+    if (!room || room.status !== 'playing') {
+      return null;
+    }
+
+    const player = room.players.find((p) => p.id === socketId);
+    return forfeitRoomPlayer(room, player);
   }
 
   function requestRematch(socketId) {
@@ -316,7 +383,12 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
       return { error: 'Opponent is no longer in the room.' };
     }
 
-    room.rematchVotes.add(socketId);
+    const player = room.players.find((p) => p.id === socketId);
+    if (!player) {
+      return { error: 'Player not found in room.' };
+    }
+
+    room.rematchVotes.add(player.token);
     if (room.rematchVotes.size < 2) {
       return { roomCode, ready: false, votes: room.rematchVotes.size };
     }
@@ -325,9 +397,12 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
     room.puzzleData = puzzleGenerator(room.difficulty);
     room.status = 'playing';
     room.startedAt = Date.now();
-    room.players = room.players.map((p) =>
-      createPlayerState(p.id, p.name, room.puzzleData.puzzle)
-    );
+    room.players = room.players.map((p) => {
+      const next = createPlayerState(p.id, p.name, room.puzzleData.puzzle, p.token);
+      next.connected = p.connected;
+      next.disconnectedAt = p.disconnectedAt;
+      return next;
+    });
 
     return {
       roomCode,
@@ -348,31 +423,72 @@ export function createGameManager({ puzzleGenerator = generatePuzzle } = {}) {
     const room = rooms.get(roomCode);
     if (!room) return null;
 
+    const player = room.players.find((p) => p.id === socketId);
+    if (!player) return null;
+
+    player.connected = false;
+    player.disconnectedAt = Date.now();
+
+    return {
+      roomCode,
+      playerId: player.id,
+      playerToken: player.token,
+      playerName: player.name,
+      status: room.status,
+    };
+  }
+
+  function expireDisconnect(roomCode, playerToken) {
+    const room = rooms.get(roomCode);
+    if (!room) return null;
+
+    const player = room.players.find((p) => p.token === playerToken);
+    if (!player || player.connected) return null;
+
     if (room.status === 'waiting') {
       rooms.delete(roomCode);
       return { roomCode, closed: true };
     }
 
-    const forfeitOutcome = forfeitPlayer(socketId);
-    const remaining = room.players.filter((p) => p.id !== socketId);
-    if (remaining.length === 0) {
+    const forfeitOutcome = forfeitRoomPlayer(room, player);
+    if (room.players.every((p) => !p.connected)) {
       rooms.delete(roomCode);
     }
 
     return {
       roomCode,
-      disconnectedId: socketId,
+      expired: true,
+      disconnectedId: player.id,
       forfeitOutcome,
     };
+  }
+
+  function leaveRoom(socketId) {
+    const roomCode = socketToRoom.get(socketId);
+    if (!roomCode) return null;
+    socketToRoom.delete(socketId);
+
+    const room = rooms.get(roomCode);
+    if (!room) return null;
+
+    if (room.status === 'waiting' && room.players.length <= 1) {
+      rooms.delete(roomCode);
+      return { roomCode, closed: true };
+    }
+
+    return { roomCode, closed: false };
   }
 
   return {
     createRoom,
     joinRoom,
+    rejoinRoom,
     submitMove,
     forfeitPlayer,
     requestRematch,
     handleDisconnect,
+    expireDisconnect,
+    leaveRoom,
     getRoom: (code) => rooms.get(code),
   };
 }

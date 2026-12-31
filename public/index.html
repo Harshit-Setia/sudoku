@@ -28,8 +28,29 @@
         </div>
       </header>
 
+      <div id="connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
+        <span id="connection-banner-text">Connection lost. Reconnecting...</span>
+        <button id="reconnect-btn" type="button" class="btn btn-small btn-primary">
+          Reconnect Now
+        </button>
+      </div>
+
       <!-- LOBBY VIEW -->
       <main id="lobby-view" class="view active">
+        <div id="rejoin-banner" class="rejoin-banner card hidden">
+          <div class="rejoin-banner-info">
+            <strong>Previous Room Found: <span id="rejoin-room-code">------</span></strong>
+            <span class="muted small">Exited by mistake? Rejoin your active match.</span>
+          </div>
+          <div class="rejoin-banner-actions">
+            <button id="rejoin-btn" type="button" class="btn btn-primary btn-small">
+              Rejoin Room
+            </button>
+            <button id="dismiss-rejoin-btn" type="button" class="btn btn-secondary btn-small">
+              Dismiss
+            </button>
+          </div>
+        </div>
         <section class="lobby-grid">
           <div class="card">
             <h2>Create a Challenge</h2>
@@ -102,6 +123,9 @@
           <p class="muted small">
             Difficulty: <strong id="waiting-difficulty">Medium</strong>
           </p>
+          <button id="waiting-leave-btn" type="button" class="btn btn-secondary btn-small">
+            Cancel &amp; Back to Lobby
+          </button>
         </div>
       </main>
 

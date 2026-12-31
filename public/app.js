@@ -1,7 +1,12 @@
 const socket = io();
 
+const SESSION_KEY = 'sudoku-session';
+const NOTES_KEY_PREFIX = 'sudoku-notes-';
+
 const state = {
   playerId: null,
+  playerToken: null,
+  playerName: null,
   roomCode: null,
   difficulty: 'medium',
   initialPuzzle: null,
@@ -35,6 +40,74 @@ const resultsModal = document.getElementById('results-modal');
 const rematchStatus = document.getElementById('rematch-status');
 const themeToggleBtn = document.getElementById('theme-toggle');
 const notesToggleBtn = document.getElementById('notes-toggle-btn');
+const connectionBanner = document.getElementById('connection-banner');
+const connectionBannerText = document.getElementById('connection-banner-text');
+const reconnectBtn = document.getElementById('reconnect-btn');
+const rejoinBanner = document.getElementById('rejoin-banner');
+const rejoinRoomCodeEl = document.getElementById('rejoin-room-code');
+
+function saveSession(session) {
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Storage unavailable
+  }
+}
+
+function loadSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.roomCode && parsed.playerToken) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function clearSession() {
+  try {
+    const existing = loadSession();
+    if (existing?.roomCode) {
+      localStorage.removeItem(`${NOTES_KEY_PREFIX}${existing.roomCode}`);
+    }
+    if (state.roomCode) {
+      localStorage.removeItem(`${NOTES_KEY_PREFIX}${state.roomCode}`);
+    }
+    localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // Storage unavailable
+  }
+}
+
+function saveNotes() {
+  if (!state.roomCode || !state.notes) return;
+  try {
+    const serialized = state.notes.map((row) => row.map((cellSet) => [...cellSet]));
+    localStorage.setItem(`${NOTES_KEY_PREFIX}${state.roomCode}`, JSON.stringify(serialized));
+  } catch {
+    // Storage unavailable
+  }
+}
+
+function loadNotes(roomCode) {
+  try {
+    const raw = localStorage.getItem(`${NOTES_KEY_PREFIX}${roomCode}`);
+    if (!raw) return createEmptyNotes();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length !== 9) return createEmptyNotes();
+    return parsed.map((row) =>
+      Array.isArray(row) && row.length === 9
+        ? row.map((arr) => new Set(Array.isArray(arr) ? arr : []))
+        : Array.from({ length: 9 }, () => new Set())
+    );
+  } catch {
+    return createEmptyNotes();
+  }
+}
 
 function applyTheme(theme) {
   const normalized = theme === 'dark' ? 'dark' : 'light';
@@ -247,13 +320,16 @@ function updatePlayerCard(prefix, summary) {
   document.getElementById(`${prefix}-score`).textContent = String(summary.score);
 
   const statusEl = document.getElementById(`${prefix}-status`);
-  statusEl.classList.remove('done', 'forfeit');
+  statusEl.classList.remove('done', 'forfeit', 'reconnecting');
   if (summary.forfeited) {
     statusEl.textContent = 'Forfeited';
     statusEl.classList.add('forfeit');
   } else if (summary.finished) {
     statusEl.textContent = 'Finished';
     statusEl.classList.add('done');
+  } else if (summary.connected === false) {
+    statusEl.textContent = 'Reconnecting...';
+    statusEl.classList.add('reconnecting');
   } else {
     statusEl.textContent = 'Playing';
   }
@@ -268,6 +344,7 @@ function clearPeerNotes(row, col, num) {
       }
     }
   }
+  saveNotes();
 }
 
 function submitDigit(num) {
@@ -282,12 +359,14 @@ function submitDigit(num) {
     } else {
       state.notes[row][col].add(num);
     }
+    saveNotes();
     renderBoard();
     return;
   }
 
   if (num === 0 && state.board[row][col] === 0 && state.notes[row][col].size > 0) {
     state.notes[row][col].clear();
+    saveNotes();
     renderBoard();
     return;
   }
@@ -295,6 +374,7 @@ function submitDigit(num) {
   state.board[row][col] = num;
   if (num !== 0) {
     state.notes[row][col].clear();
+    saveNotes();
   }
   renderBoard();
 
@@ -331,8 +411,17 @@ document.getElementById('create-form').addEventListener('submit', (e) => {
       return;
     }
     state.playerId = res.playerId;
+    state.playerToken = res.playerToken;
+    state.playerName = name;
     state.roomCode = res.roomCode;
     state.difficulty = res.difficulty;
+
+    saveSession({
+      roomCode: res.roomCode,
+      playerToken: res.playerToken,
+      playerName: name,
+    });
+    rejoinBanner.classList.add('hidden');
 
     waitingRoomCode.textContent = res.roomCode;
     waitingDifficulty.textContent = res.difficulty;
@@ -348,14 +437,29 @@ document.getElementById('join-form').addEventListener('submit', (e) => {
   clearLobbyError();
   const name = document.getElementById('join-name').value.trim();
   const roomCode = document.getElementById('join-code').value.trim().toUpperCase();
+  const saved = loadSession();
+  const playerToken = saved && saved.roomCode === roomCode ? saved.playerToken : undefined;
 
-  socket.emit('room:join', { roomCode, name }, (res) => {
+  socket.emit('room:join', { roomCode, name, playerToken }, (res) => {
     if (!res || res.error) {
       showLobbyError(res?.error || 'Could not join room.');
       return;
     }
+    if (res.rejoined) {
+      applyRejoinState(res);
+      return;
+    }
     state.playerId = res.playerId;
+    state.playerToken = res.playerToken;
+    state.playerName = name;
     state.roomCode = res.roomCode;
+
+    saveSession({
+      roomCode: res.roomCode,
+      playerToken: res.playerToken,
+      playerName: name,
+    });
+    rejoinBanner.classList.add('hidden');
   });
 });
 
@@ -451,59 +555,17 @@ document.getElementById('rematch-btn').addEventListener('click', () => {
   });
 });
 
-document.getElementById('leave-btn').addEventListener('click', () => {
-  window.location.reload();
-});
+function leaveToLobby() {
+  clearSession();
+  socket.emit('room:leave', () => {
+    window.location.reload();
+  });
+}
 
-// Socket Listeners
-socket.on('game:start', (data) => {
-  state.roomCode = data.roomCode;
-  state.difficulty = data.difficulty;
-  state.initialPuzzle = data.puzzle.map((r) => [...r]);
-  state.board = data.puzzle.map((r) => [...r]);
-  state.notes = createEmptyNotes();
-  setNotesMode(false);
-  state.selected = { row: 0, col: 0 };
-  state.serverConflicts = new Set();
-  state.startedAt = Date.now();
-  state.finished = false;
+document.getElementById('leave-btn').addEventListener('click', leaveToLobby);
+document.getElementById('waiting-leave-btn').addEventListener('click', leaveToLobby);
 
-  topbarRoomCode.textContent = data.roomCode;
-  topbarDifficulty.textContent = data.difficulty;
-  roomPill.classList.remove('hidden');
-  waitingFinishBanner.textContent =
-    'You finished! Waiting for your opponent to finish so we can compare mistakes, time, and score...';
-  waitingFinishBanner.classList.add('hidden');
-  resultsModal.classList.add('hidden');
-  rematchStatus.classList.add('hidden');
-
-  const me = data.players.find((p) => p.id === state.playerId) || data.players[0];
-  const opp = data.players.find((p) => p.id !== me.id) || data.players[1];
-  updatePlayerCard('me', me);
-  updatePlayerCard('opp', opp);
-
-  showView('game');
-  renderBoard();
-  startTimer();
-});
-
-socket.on('game:opponentUpdate', (oppSummary) => {
-  updatePlayerCard('opp', oppSummary);
-});
-
-socket.on('game:opponentDisconnected', () => {
-  const statusEl = document.getElementById('opp-status');
-  statusEl.textContent = 'Disconnected';
-  statusEl.classList.remove('done');
-  statusEl.classList.add('forfeit');
-});
-
-socket.on('game:rematchRequested', () => {
-  rematchStatus.textContent = 'Opponent wants a rematch! Click "Play Again" to start.';
-  rematchStatus.classList.remove('hidden');
-});
-
-socket.on('game:results', (results) => {
+function renderResultsModal(results) {
   state.finished = true;
   stopTimer();
   waitingFinishBanner.classList.add('hidden');
@@ -558,4 +620,221 @@ socket.on('game:results', (results) => {
     .join('');
 
   resultsModal.classList.remove('hidden');
+}
+
+function applyRejoinState(data) {
+  state.playerId = data.playerId;
+  state.playerToken = data.playerToken;
+  state.roomCode = data.roomCode;
+  state.difficulty = data.difficulty;
+
+  const me = data.players.find((p) => p.id === state.playerId) || data.players[0];
+  state.playerName = me?.name || state.playerName;
+  saveSession({
+    roomCode: data.roomCode,
+    playerToken: data.playerToken,
+    playerName: state.playerName,
+  });
+
+  rejoinBanner.classList.add('hidden');
+  connectionBanner.classList.add('hidden');
+  topbarRoomCode.textContent = data.roomCode;
+  topbarDifficulty.textContent = data.difficulty;
+  roomPill.classList.remove('hidden');
+
+  if (data.status === 'waiting') {
+    waitingRoomCode.textContent = data.roomCode;
+    waitingDifficulty.textContent = data.difficulty;
+    showView('waiting');
+    return;
+  }
+
+  state.initialPuzzle = data.puzzle.map((r) => [...r]);
+  state.board = data.board.map((r) => [...r]);
+  state.notes = loadNotes(data.roomCode);
+  state.selected = state.selected || { row: 0, col: 0 };
+  state.serverConflicts = new Set(data.serverConflicts || []);
+  state.startedAt = data.startedAt;
+  state.finished = Boolean(me?.finished || data.status === 'finished');
+
+  const opp = data.players.find((p) => p.id !== me.id) || data.players[1];
+  updatePlayerCard('me', me);
+  if (opp) updatePlayerCard('opp', opp);
+
+  showView('game');
+  renderBoard();
+
+  if (data.status === 'finished' && data.results) {
+    matchTimerEl.textContent = formatTime(me?.finishTimeMs);
+    renderResultsModal(data.results);
+    if (data.rematchRequestedByOpponent) {
+      rematchStatus.textContent = 'Opponent wants a rematch! Click "Play Again" to start.';
+      rematchStatus.classList.remove('hidden');
+    }
+    return;
+  }
+
+  resultsModal.classList.add('hidden');
+  rematchStatus.classList.add('hidden');
+
+  if (me?.finished) {
+    stopTimer();
+    matchTimerEl.textContent = formatTime(me.finishTimeMs);
+    waitingFinishBanner.textContent = me.forfeited
+      ? 'You forfeited. Waiting for opponent to finish...'
+      : 'You finished! Waiting for your opponent to finish so we can compare mistakes, time, and score...';
+    waitingFinishBanner.classList.remove('hidden');
+  } else {
+    waitingFinishBanner.classList.add('hidden');
+    startTimer();
+  }
+}
+
+function attemptRejoin(session) {
+  if (!session?.roomCode) return;
+  socket.emit(
+    'room:rejoin',
+    {
+      roomCode: session.roomCode,
+      playerToken: session.playerToken,
+      name: session.playerName,
+    },
+    (res) => {
+      if (!res || res.error) {
+        clearSession();
+        rejoinBanner.classList.add('hidden');
+        if (state.roomCode) {
+          showLobbyError(res?.error || 'Room expired.');
+          state.roomCode = null;
+          state.playerToken = null;
+          roomPill.classList.add('hidden');
+          showView('lobby');
+        }
+        return;
+      }
+      applyRejoinState(res);
+    }
+  );
+}
+
+reconnectBtn.addEventListener('click', () => {
+  connectionBannerText.textContent = 'Reconnecting...';
+  reconnectBtn.disabled = true;
+  if (!socket.connected) {
+    socket.connect();
+  } else {
+    const activeSession =
+      state.roomCode && state.playerToken
+        ? { roomCode: state.roomCode, playerToken: state.playerToken, playerName: state.playerName }
+        : loadSession();
+    attemptRejoin(activeSession);
+  }
+});
+
+document.getElementById('rejoin-btn').addEventListener('click', () => {
+  const saved = loadSession();
+  if (saved) attemptRejoin(saved);
+});
+
+document.getElementById('dismiss-rejoin-btn').addEventListener('click', () => {
+  clearSession();
+  rejoinBanner.classList.add('hidden');
+});
+
+// Socket Listeners
+socket.on('connect', () => {
+  connectionBanner.classList.add('hidden');
+  reconnectBtn.disabled = false;
+  connectionBannerText.textContent = 'Connection lost. Reconnecting...';
+
+  if (state.roomCode && state.playerToken) {
+    attemptRejoin({
+      roomCode: state.roomCode,
+      playerToken: state.playerToken,
+      playerName: state.playerName,
+    });
+    return;
+  }
+
+  const saved = loadSession();
+  if (saved) {
+    rejoinRoomCodeEl.textContent = saved.roomCode;
+    rejoinBanner.classList.remove('hidden');
+    attemptRejoin(saved);
+  }
+});
+
+socket.on('disconnect', () => {
+  if (state.roomCode && !views.lobby.classList.contains('active')) {
+    connectionBannerText.textContent = 'Connection lost. Reconnecting...';
+    reconnectBtn.disabled = false;
+    connectionBanner.classList.remove('hidden');
+  }
+});
+
+socket.on('game:start', (data) => {
+  state.roomCode = data.roomCode;
+  state.difficulty = data.difficulty;
+  state.initialPuzzle = data.puzzle.map((r) => [...r]);
+  state.board = data.puzzle.map((r) => [...r]);
+  state.notes = createEmptyNotes();
+  saveNotes();
+  setNotesMode(false);
+  state.selected = { row: 0, col: 0 };
+  state.serverConflicts = new Set();
+  state.startedAt = data.startedAt || Date.now();
+  state.finished = false;
+
+  topbarRoomCode.textContent = data.roomCode;
+  topbarDifficulty.textContent = data.difficulty;
+  roomPill.classList.remove('hidden');
+  rejoinBanner.classList.add('hidden');
+  waitingFinishBanner.textContent =
+    'You finished! Waiting for your opponent to finish so we can compare mistakes, time, and score...';
+  waitingFinishBanner.classList.add('hidden');
+  resultsModal.classList.add('hidden');
+  rematchStatus.classList.add('hidden');
+
+  const me = data.players.find((p) => p.id === state.playerId) || data.players[0];
+  const opp = data.players.find((p) => p.id !== me.id) || data.players[1];
+  updatePlayerCard('me', me);
+  updatePlayerCard('opp', opp);
+
+  showView('game');
+  renderBoard();
+  startTimer();
+});
+
+socket.on('game:opponentUpdate', (oppSummary) => {
+  updatePlayerCard('opp', oppSummary);
+});
+
+socket.on('game:opponentConnection', ({ connected }) => {
+  const statusEl = document.getElementById('opp-status');
+  if (statusEl.classList.contains('done') || statusEl.classList.contains('forfeit')) {
+    return;
+  }
+  statusEl.classList.remove('reconnecting');
+  if (!connected) {
+    statusEl.textContent = 'Reconnecting...';
+    statusEl.classList.add('reconnecting');
+  } else {
+    statusEl.textContent = 'Playing';
+  }
+});
+
+socket.on('game:opponentDisconnected', () => {
+  const statusEl = document.getElementById('opp-status');
+  statusEl.textContent = 'Disconnected';
+  statusEl.classList.remove('done', 'reconnecting');
+  statusEl.classList.add('forfeit');
+});
+
+socket.on('game:rematchRequested', () => {
+  rematchStatus.textContent = 'Opponent wants a rematch! Click "Play Again" to start.';
+  rematchStatus.classList.remove('hidden');
+});
+
+socket.on('game:results', (results) => {
+  renderResultsModal(results);
 });

@@ -12,6 +12,18 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 const gameManager = createGameManager();
+const RECONNECT_GRACE_MS = 90_000;
+const disconnectTimers = new Map();
+
+function clearDisconnectTimer(roomCode, playerToken) {
+  if (!roomCode || !playerToken) return;
+  const key = `${roomCode}:${playerToken}`;
+  const existing = disconnectTimers.get(key);
+  if (existing) {
+    clearTimeout(existing);
+    disconnectTimers.delete(key);
+  }
+}
 
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -29,18 +41,72 @@ io.on('connection', (socket) => {
   });
 
   socket.on('room:join', (payload = {}, callback) => {
-    const result = gameManager.joinRoom(socket.id, payload.roomCode, payload.name);
+    const result = gameManager.joinRoom(
+      socket.id,
+      payload.roomCode,
+      payload.name,
+      payload.playerToken
+    );
     if (result.error) {
       if (typeof callback === 'function') callback({ error: result.error });
       return;
     }
 
+    if (result.rejoined) {
+      clearDisconnectTimer(result.roomCode, result.playerToken);
+      socket.join(result.roomCode);
+      if (typeof callback === 'function') {
+        callback({ ok: true, ...result });
+      }
+      socket.to(result.roomCode).emit('game:opponentConnection', {
+        connected: true,
+        playerId: socket.id,
+      });
+      return;
+    }
+
     socket.join(result.roomCode);
     if (typeof callback === 'function') {
-      callback({ ok: true, playerId: socket.id, roomCode: result.roomCode });
+      callback({
+        ok: true,
+        playerId: socket.id,
+        playerToken: result.playerToken,
+        roomCode: result.roomCode,
+      });
     }
 
     io.to(result.roomCode).emit('game:start', result);
+  });
+
+  socket.on('room:rejoin', (payload = {}, callback) => {
+    const result = gameManager.rejoinRoom(
+      socket.id,
+      payload.roomCode,
+      payload.playerToken,
+      payload.name
+    );
+    if (result.error) {
+      if (typeof callback === 'function') callback({ error: result.error });
+      return;
+    }
+
+    clearDisconnectTimer(result.roomCode, result.playerToken);
+    socket.join(result.roomCode);
+    if (typeof callback === 'function') {
+      callback({ ok: true, ...result });
+    }
+    socket.to(result.roomCode).emit('game:opponentConnection', {
+      connected: true,
+      playerId: socket.id,
+    });
+  });
+
+  socket.on('room:leave', (callback) => {
+    const outcome = gameManager.leaveRoom(socket.id);
+    if (outcome?.roomCode) {
+      socket.leave(outcome.roomCode);
+    }
+    if (typeof callback === 'function') callback({ ok: true });
   });
 
   socket.on('game:move', (payload = {}, callback) => {
@@ -108,17 +174,29 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', () => {
     const outcome = gameManager.handleDisconnect(socket.id);
-    if (!outcome || outcome.closed) return;
+    if (!outcome) return;
 
-    if (outcome.forfeitOutcome) {
-      socket
-        .to(outcome.roomCode)
-        .emit('game:opponentUpdate', outcome.forfeitOutcome.playerSummary);
-      socket.to(outcome.roomCode).emit('game:opponentDisconnected');
-      if (outcome.forfeitOutcome.matchFinished) {
-        io.to(outcome.roomCode).emit('game:results', outcome.forfeitOutcome.results);
+    socket.to(outcome.roomCode).emit('game:opponentConnection', {
+      connected: false,
+      gracePeriodMs: RECONNECT_GRACE_MS,
+    });
+
+    const timerKey = `${outcome.roomCode}:${outcome.playerToken}`;
+    clearDisconnectTimer(outcome.roomCode, outcome.playerToken);
+    const timer = setTimeout(() => {
+      disconnectTimers.delete(timerKey);
+      const expired = gameManager.expireDisconnect(outcome.roomCode, outcome.playerToken);
+      if (!expired || expired.closed) return;
+
+      if (expired.forfeitOutcome) {
+        io.to(expired.roomCode).emit('game:opponentUpdate', expired.forfeitOutcome.playerSummary);
+        io.to(expired.roomCode).emit('game:opponentDisconnected');
+        if (expired.forfeitOutcome.matchFinished) {
+          io.to(expired.roomCode).emit('game:results', expired.forfeitOutcome.results);
+        }
       }
-    }
+    }, RECONNECT_GRACE_MS);
+    disconnectTimers.set(timerKey, timer);
   });
 });
 
